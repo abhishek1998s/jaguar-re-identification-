@@ -1,0 +1,25 @@
+# PyTorch with CUDA 12.4 (install separately):
+#   pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0+cu124
+torchvision==0.21.0+cu124
+torchaudio==2.6.0+cu124
+
+# Model & training
+timm==1.0.24
+albumentations==2.0.8
+pytorch-metric-learning==2.9.0
+huggingface_hub==1.4.1
+
+# Data & computation
+numpy==2.4.0
+pandas==2.3.3
+scipy==1.16.3
+scikit-learn==1.8.0
+opencv-python-headless==4.13.0.92
+faiss-cpu==1.13.2
+
+# Visualization & utilities
+matplotlib==3.10.8
+seaborn==0.13.2
+tqdm==4.67.1
+pillow==12.0.0
