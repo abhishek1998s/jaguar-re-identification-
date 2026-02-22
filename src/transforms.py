@@ -17,7 +17,7 @@ def get_train_transforms(img_size=384):
         A.RandomCrop(height=img_size, width=img_size, p=1.0),
         A.HorizontalFlip(p=0.5),
         A.Affine(
-            translate_percent=0.05, scale=(0.9, 1.1), rotate=(-15, 15),
+            translate_percent=(-0.05, 0.05), scale=(0.9, 1.1), rotate=(-15, 15),
             border_mode=0, p=0.5,
         ),
         A.ColorJitter(

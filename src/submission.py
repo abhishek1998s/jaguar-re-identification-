@@ -11,11 +11,12 @@ def generate_submission(filenames, sim_matrix, output_name="submission.csv"):
     """
     Generate submission CSV from similarity matrix.
 
-    Maps cosine similarity from [-1, 1] to [0, 1] via (cos + 1) / 2.
+    Uses min-max normalization to map any similarity range to [0, 1].
+    Works for both raw cosine [-1, 1] and re-ranked [~0, 1] similarities.
 
     Args:
         filenames: list of test filenames (sorted)
-        sim_matrix: (N, N) cosine similarity matrix
+        sim_matrix: (N, N) similarity matrix
         output_name: output filename
     """
     SUBMISSION_DIR.mkdir(parents=True, exist_ok=True)
@@ -26,14 +27,17 @@ def generate_submission(filenames, sim_matrix, output_name="submission.csv"):
     # Load test pairs
     test_df = pd.read_csv(TEST_CSV)
 
-    similarities = []
-    for _, row in test_df.iterrows():
-        q_idx = fname_to_idx[row["query_image"]]
-        g_idx = fname_to_idx[row["gallery_image"]]
-        cos_sim = sim_matrix[q_idx, g_idx]
-        # Map [-1, 1] → [0, 1]
-        similarity = (cos_sim + 1.0) / 2.0
-        similarities.append(similarity)
+    # Vectorized lookup
+    q_idx = test_df["query_image"].map(fname_to_idx).values
+    g_idx = test_df["gallery_image"].map(fname_to_idx).values
+    raw_sims = sim_matrix[q_idx, g_idx]
+
+    # Min-max normalize to [0, 1]
+    s_min, s_max = raw_sims.min(), raw_sims.max()
+    if s_max - s_min > 1e-8:
+        similarities = (raw_sims - s_min) / (s_max - s_min)
+    else:
+        similarities = np.full_like(raw_sims, 0.5)
 
     submission = pd.DataFrame({
         "row_id": test_df["row_id"],

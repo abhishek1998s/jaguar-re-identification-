@@ -28,7 +28,7 @@ def extract_embeddings(model, dataloader):
         with autocast("cuda", enabled=USE_AMP):
             embeddings = model(images)
 
-        all_embeddings.append(embeddings.cpu().numpy())
+        all_embeddings.append(embeddings.float().cpu().numpy())
         all_filenames.extend(fnames)
 
     all_embeddings = np.concatenate(all_embeddings, axis=0)

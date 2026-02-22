@@ -1,6 +1,7 @@
 """Training loop with AMP, gradient accumulation, and 5-fold CV."""
 
 import sys
+import math
 import time
 import argparse
 import numpy as np
@@ -49,10 +50,12 @@ def train_one_epoch(model, arcface, loader, optimizer, scheduler, scaler, epoch,
         scaler.scale(loss).backward()
 
         if (batch_idx + 1) % grad_accum == 0 or (batch_idx + 1) == len(loader):
+            old_scale = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
             optimizer.zero_grad()
-            scheduler.step()
+            if scaler.get_scale() >= old_scale:
+                scheduler.step()
 
         total_loss += loss.item() * grad_accum
         num_batches += 1
@@ -73,7 +76,7 @@ def validate(model, loader):
         with autocast("cuda", enabled=USE_AMP):
             embeddings = model(images)
 
-        all_embeddings.append(embeddings.cpu().numpy())
+        all_embeddings.append(embeddings.float().cpu().numpy())
         all_labels.append(labels.numpy())
 
     all_embeddings = np.concatenate(all_embeddings, axis=0)
@@ -138,7 +141,8 @@ def train_fold(fold, train_df, val_df, use_fallback=False):
     optimizer = torch.optim.AdamW(param_groups, weight_decay=WEIGHT_DECAY)
 
     # Scheduler
-    total_steps = len(train_loader) * NUM_EPOCHS // GRAD_ACCUM
+    steps_per_epoch = math.ceil(len(train_loader) / GRAD_ACCUM)
+    total_steps = steps_per_epoch * NUM_EPOCHS
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         optimizer, max_lr=[LR_BACKBONE, LR_HEAD, LR_ARCFACE],
         total_steps=total_steps, pct_start=WARMUP_PCT,
