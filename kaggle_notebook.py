@@ -550,7 +550,7 @@ def get_train_transforms(img_size=384):
         A.PadIfNeeded(min_height=img_size, min_width=img_size, border_mode=0, fill=0),
         A.RandomCrop(height=img_size, width=img_size, p=1.0),
         A.HorizontalFlip(p=0.5),
-        A.Affine(translate_percent=0.05, scale=(0.9, 1.1), rotate=(-15, 15),
+        A.Affine(translate_percent=(-0.05, 0.05), scale=(0.9, 1.1), rotate=(-15, 15),
                  border_mode=0, p=0.5),
         A.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05, p=0.5),
         A.CoarseDropout(num_holes_range=(1, 4),
@@ -750,7 +750,7 @@ class JaguarReIDModel(nn.Module):
         return F.normalize(embeddings, p=2, dim=1)
 
 # %% [markdown]
-"""
+r"""
 <a id="8"></a>
 <div style="padding: 20px; background-color: #1B2631; border-left: 5px solid #e94560; border-radius: 4px; margin: 15px 0;">
     <h2 style="color: #e94560; margin: 0;">8. Loss Function: SubCenterArcFace with Focal Modulation</h2>
@@ -875,10 +875,12 @@ def train_one_epoch(model, arcface, loader, optimizer, scheduler, scaler, epoch)
         scaler.scale(loss).backward()
 
         if (i + 1) % ga == 0 or (i + 1) == len(loader):
+            old_scale = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
             optimizer.zero_grad()
-            scheduler.step()
+            if scaler.get_scale() >= old_scale:
+                scheduler.step()
 
         total_loss += loss.item() * ga
         n_batches += 1
@@ -895,7 +897,7 @@ def validate(model, loader):
         images = images.to(DEVICE, non_blocking=True)
         with autocast("cuda", enabled=CFG["use_amp"]):
             emb = model(images)
-        all_emb.append(emb.cpu().numpy())
+        all_emb.append(emb.float().cpu().numpy())
         all_lbl.append(labels.numpy())
     all_emb = np.concatenate(all_emb)
     all_lbl = np.concatenate(all_lbl)
@@ -938,7 +940,8 @@ def train_fold(fold, train_df, val_df):
         {"params": arcface.parameters(), "lr": CFG["lr_arcface"]},
     ], weight_decay=CFG["weight_decay"])
 
-    total_steps = len(train_loader) * CFG["num_epochs"] // CFG["grad_accum"]
+    steps_per_epoch = math.ceil(len(train_loader) / CFG["grad_accum"])
+    total_steps = steps_per_epoch * CFG["num_epochs"]
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         optimizer,
         max_lr=[CFG["lr_backbone"], CFG["lr_head"], CFG["lr_arcface"]],
@@ -1027,7 +1030,7 @@ def extract_embeddings(model, dataloader):
         images = images.to(DEVICE, non_blocking=True)
         with autocast("cuda", enabled=CFG["use_amp"]):
             emb = model(images)
-        all_emb.append(emb.cpu().numpy())
+        all_emb.append(emb.float().cpu().numpy())
         all_fnames.extend(fnames)
     return np.concatenate(all_emb), all_fnames
 
@@ -1211,17 +1214,19 @@ def post_process(embeddings, use_rerank=True):
 <a id="12"></a>
 <div style="padding: 20px; background-color: #1B2631; border-left: 5px solid #e94560; border-radius: 4px; margin: 15px 0;">
     <h2 style="color: #e94560; margin: 0;">12. Submission Generation & Validation</h2>
-    <p style="color: #aaa; margin: 5px 0 0 0; font-size: 0.9em;">Map cosine similarities to [0,1] and create the final CSV</p>
+    <p style="color: #aaa; margin: 5px 0 0 0; font-size: 0.9em;">Map similarities to [0,1] and create the final CSV</p>
 </div>
 
 ### Similarity Mapping
 
-Cosine similarity naturally lies in [-1, 1]. The competition expects values in [0, 1].
-We map via: `similarity = (cosine + 1) / 2`
+The competition expects values in [0, 1]. After post-processing (DBA + QE + re-ranking),
+similarity values may be in different ranges depending on the pipeline:
+- Raw cosine similarity: [-1, 1]
+- After re-ranking: approximately [0, 1]
 
-- `cos = 1.0` (identical embeddings) -> `sim = 1.0`
-- `cos = 0.0` (orthogonal) -> `sim = 0.5`
-- `cos = -1.0` (opposite) -> `sim = 0.0`
+We use **min-max normalization** to map any range to [0, 1], which correctly preserves
+the ranking regardless of which pipeline stages were applied. Since the competition
+metric (mAP) is ranking-based, this is equivalent to any monotonic mapping.
 
 ### Validation Checks
 
@@ -1236,11 +1241,17 @@ def generate_submission(filenames, sim_matrix, output_name="submission.csv"):
     fname_to_idx = {f: i for i, f in enumerate(filenames)}
     test_df = pd.read_csv(TEST_CSV)
 
-    sims = []
-    for _, row in test_df.iterrows():
-        cos_sim = sim_matrix[fname_to_idx[row["query_image"]],
-                             fname_to_idx[row["gallery_image"]]]
-        sims.append((cos_sim + 1.0) / 2.0)  # map [-1,1] -> [0,1]
+    q_idx = test_df["query_image"].map(fname_to_idx).values
+    g_idx = test_df["gallery_image"].map(fname_to_idx).values
+    raw_sims = sim_matrix[q_idx, g_idx]
+
+    # Min-max normalize to [0, 1] — works for both raw cosine [-1,1]
+    # and re-ranked similarities [~0, 1]
+    s_min, s_max = raw_sims.min(), raw_sims.max()
+    if s_max - s_min > 1e-8:
+        sims = (raw_sims - s_min) / (s_max - s_min)
+    else:
+        sims = np.full_like(raw_sims, 0.5)
 
     sub = pd.DataFrame({"row_id": test_df["row_id"], "similarity": sims})
     sub["similarity"] = sub["similarity"].clip(0, 1)
@@ -1312,11 +1323,13 @@ def main():
     print("\n>>> PHASE 2: INFERENCE")
     filenames = get_test_filenames()
     all_fold_embeddings = []
+    loaded_folds = []
 
     for fold in range(CFG["num_folds"]):
         ckpt_path = CHECKPOINT_DIR / f"fold{fold}_best.pt"
         if not ckpt_path.exists():
             continue
+        loaded_folds.append(fold)
 
         model = JaguarReIDModel(
             CFG["model_name"], embed_dim=CFG["embed_dim"],
@@ -1340,8 +1353,8 @@ def main():
         torch.cuda.empty_cache()
 
     # Save per-fold embeddings
-    for i, emb in enumerate(all_fold_embeddings):
-        save_embeddings_npy(emb, filenames, tag=f"fold{i}_test")
+    for fold_num, emb in zip(loaded_folds, all_fold_embeddings):
+        save_embeddings_npy(emb, filenames, tag=f"fold{fold_num}_test")
 
     # Average embeddings across folds + re-normalize
     avg_emb = np.mean(all_fold_embeddings, axis=0)
